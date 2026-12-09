@@ -1062,12 +1062,17 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     x = self.shrink_to(tuple(i if d != dim else None for d,i in enumerate(index.shape))).unsqueeze(-1).transpose(-1, dim)
     return (index.unsqueeze(-1)._one_hot_along_dim(self.shape[dim]).where(x, 0)).sum(-1, dtype=self.dtype)
 
-  def interpolate(self, size:tuple[int, ...], mode:str="linear", align_corners:bool=False) -> Self:
+  def interpolate(self, size:tuple[int, ...], mode:str="linear", align_corners:bool=False,
+                  roi:tuple[float, ...]|None=None, extrapolation_value:float=0.0) -> Self:
     """
     Downsamples or Upsamples to the input `size`, accepts 0 to N batch dimensions.
 
     The interpolation algorithm is selected with `mode` which currently only supports `linear`, `nearest` and `nearest-exact`.
     To run `bilinear` or `trilinear`, pass in a 2D or 3D size.
+
+    `roi` optionally restricts the sampled region to a `(start, end)` window per interpolated axis, passed as all starts
+    followed by all ends in normalized coordinates, sampling corner-aligned inside the window.
+    Values read outside of the input are `extrapolation_value`.
 
     ```python exec="true" source="above" session="tensor" result="python"
     t = Tensor([[1, 2, 3, 4], [21, 22, 23, 24], [41, 42, 43, 44]])
@@ -1080,11 +1085,25 @@ class OpMixin(ElementwiseMixin, ReduceMixin):
     assert isinstance(size, (tuple,list)) and all_int(size) and 0 < len(size) <= self.ndim, f"invalid {size=}"
     assert mode in ("linear", "nearest", "nearest-exact"), "only supports linear, nearest or nearest-exact interpolate"
     assert not (align_corners and mode != "linear"), "align_corners option can only be set with the interpolating mode linear"
+    assert roi is None or len(roi) == 2*len(size), f"invalid {roi=}"
+    window = None if roi is None else [(roi[k], roi[k+len(size)]) for k in range(len(size))]
     x, expand = self, list(self.shape)
     for i in range(-1,-len(size)-1,-1):
       in_sz, reshape = int(self.shape[i]), [1] * self.ndim
       reshape[i] = expand[i] = size[i]
-      if mode == "linear":
+      if window is not None:
+        (start, end), arr = window[i], self.arange(size[i], dtype=dtypes.float32)
+        pos = arr * ((end-start)*(in_sz-1)/(size[i]-1)) + start*(in_sz-1) if size[i] > 1 else arr + (start+end)/2*(in_sz-1)
+        if mode == "linear":
+          low, high, perc = (fl:=pos.floor()).cast(dtypes.int32), (fl+1).cast(dtypes.int32), pos-fl
+          low, high, perc = [y.reshape(reshape).expand(expand) for y in (low, high, perc)]
+          lo = ((low >= 0) & (low <= in_sz-1)).where(x.gather(i, low.clip(0, in_sz-1)), extrapolation_value)
+          hi = ((high >= 0) & (high <= in_sz-1)).where(x.gather(i, high.clip(0, in_sz-1)), extrapolation_value)
+          x = lo.lerp(hi, perc)
+        else:
+          index = (pos-0.5).ceil().cast(dtypes.int32).clip(0, in_sz-1).reshape(reshape).expand(expand)
+          x = x.gather(i, index)
+      elif mode == "linear":
         arr = self.arange(size[i])
         num, den = (arr*(in_sz-1), max(size[i]-1, 1)) if align_corners else ((arr*2+1)*in_sz - size[i], size[i]*2)
         num = num.clip(0, (in_sz-1)*den)

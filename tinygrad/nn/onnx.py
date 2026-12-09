@@ -717,6 +717,14 @@ def get_onnx_ops() -> dict[str, types.FunctionType|dict[OpSetId, types.FunctionT
       assert scales is not None, "either sizes or scales must be provided"
       sizes = [int(sc * sh) for sc, sh in zip(scales, input_shape)]
 
+    if roi is not None and len(roi) > 0:
+      if mode == "cubic": raise NotImplementedError("roi is not supported for cubic mode")
+      axes = [a if a >= 0 else a + X.ndim for a in axes]
+      if len(roi) != 2 * len(axes): raise ValueError(f"roi must have a (start, end) pair per axis, got {roi=} for {axes=}")
+      perm = [a for a in range(X.ndim) if a not in axes] + axes
+      return X.permute(*perm).interpolate(tuple(sizes), mode="nearest" if mode == "nearest" else "linear",
+                                          roi=tuple(roi), extrapolation_value=extrapolation_value).permute(*argsort(perm))
+
     if all(sz == sh for sz, sh in zip(sizes, input_shape)): return X
     axes, input_shape, sizes, scales = map(list, zip(*[t for t in zip(axes, input_shape, sizes, scales) if t[3] != 1]))
     perm = [a for a in range(X.ndim) if a not in axes] + axes
